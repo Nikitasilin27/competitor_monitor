@@ -38,6 +38,15 @@ jobs:
           GIGACHAT_CLIENT_ID: ${{ secrets.GIGACHAT_CLIENT_ID }}
           GIGACHAT_CLIENT_SECRET: ${{ secrets.GIGACHAT_CLIENT_SECRET }}
         run: |
+          set -e
+          echo "Режим: ${{ github.event.inputs.mode || 'run' }}"
+          echo "Проверка секретов..."
+          [ -n "$DADATA_TOKEN" ] || (echo "::error::DADATA_TOKEN не задан" && exit 1)
+          [ -n "$TG_BOT_TOKEN" ] || (echo "::error::TG_BOT_TOKEN не задан" && exit 1)
+          [ -n "$GIGACHAT_CLIENT_ID" ] || (echo "::error::GIGACHAT_CLIENT_ID не задан" && exit 1)
+          [ -n "$GIGACHAT_CLIENT_SECRET" ] || (echo "::error::GIGACHAT_CLIENT_SECRET не задан" && exit 1)
+          echo "Все секреты на месте. Запуск..."
+          
           if [ "${{ github.event.inputs.mode }}" = "baseline" ]; then
             python competitor_monitor.py --baseline
           else

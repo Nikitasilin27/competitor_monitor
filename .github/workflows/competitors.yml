@@ -1,0 +1,57 @@
+name: Дайджест конкурентов ЭЗК
+
+on:
+  schedule:
+    # Каждый понедельник 10:00 Красноярск (03:00 UTC)
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Режим запуска"
+        required: true
+        default: "run"
+        type: choice
+        options:
+          - run
+          - baseline
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Зависимости
+        run: pip install requests
+
+      - name: Запуск мониторинга
+        env:
+          DADATA_TOKEN: ${{ secrets.DADATA_TOKEN }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          ADMIN_CHAT_ID: "-1002375937915"
+          GIGACHAT_CLIENT_ID: ${{ secrets.GIGACHAT_CLIENT_ID }}
+          GIGACHAT_CLIENT_SECRET: ${{ secrets.GIGACHAT_CLIENT_SECRET }}
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "baseline" ]; then
+            python competitor_monitor.py --baseline
+          else
+            python competitor_monitor.py
+          fi
+
+      - name: Коммит состояния
+        run: |
+          git config user.name "ezk-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add competitor_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: обновить состояние конкурентов [skip ci]"
+            git push
+          else
+            echo "Изменений нет — коммит не нужен"
+          fi

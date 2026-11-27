@@ -33,9 +33,12 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import time
 import uuid
+import xml.etree.ElementTree as ET
 import datetime as dt
+from html import unescape
 
 import requests
 import urllib3
@@ -186,22 +189,194 @@ def snapshot_from_dadata(data: dict) -> dict:
 
 
 def fetch_financials(inn: str) -> dict | None:
-    """Попытка получить финотчётность из ГИР БО ФНС.
-    Публичный эндпоинт хрупкий — при любой ошибке возвращаем None,
-    НЕ роняя пайплайн. В дайджесте напишем 'финданные недоступны'."""
+    """Получить финотчётность из ГИР БО ФНС (выручка/прибыль за последний год).
+    Публичный эндпоинт хрупкий — при любой ошибке возвращаем None."""
     try:
-        url = f"https://bo.nalog.gov.ru/bo-webservices/orgs/search?query={inn}"
-        r = requests.get(url, timeout=20, verify=False)
+        # Шаг 1: Найти организацию по ИНН
+        search_url = f"https://bo.nalog.gov.ru/bo-webservices/orgs/search?query={inn}"
+        r = requests.get(search_url, timeout=20, verify=False)
         if not r.ok:
             return None
+        
         data = r.json()
         orgs = data if isinstance(data, list) else data.get("orgs", [])
         if not orgs:
             return None
-        return {"found": True, "raw": str(orgs[0])[:200]}
+        
+        org_id = orgs[0].get("orgId") or orgs[0].get("id")
+        if not org_id:
+            return None
+        
+        # Шаг 2: Получить финотчётность
+        fin_url = f"https://bo.nalog.gov.ru/bo-webservices/orgs/{org_id}/accounting"
+        r2 = requests.get(fin_url, timeout=20, verify=False)
+        if not r2.ok:
+            return {"found": True, "revenue": None, "profit": None}
+        
+        fin_data = r2.json()
+        
+        # Извлекаем выручку и прибыль из последней отчётности
+        reports = fin_data if isinstance(fin_data, list) else fin_data.get("reports", [])
+        if not reports:
+            return {"found": True, "revenue": None, "profit": None}
+        
+        latest = reports[0]
+        revenue = None
+        profit = None
+        
+        # Ищем показатели в структуре отчётности
+        indicators = latest.get("indicators", [])
+        for ind in indicators:
+            code = ind.get("code", "")
+            value = ind.get("value")
+            if code == "4110":  # Выручка
+                revenue = value
+            elif code == "2400":  # Чистая прибыль
+                profit = value
+        
+        return {
+            "found": True,
+            "revenue": revenue,
+            "profit": profit,
+            "year": latest.get("year"),
+        }
+        
     except Exception as exc:
         print(f"    [!] ГИР БО для ИНН {inn}: {exc} (пропускаем)")
         return None
+
+
+def fetch_tenders(company_name: str, company_inn: str) -> list[dict]:
+    """Поиск госконтрактов через zakupki.gov.ru (RSS-лента).
+    Возвращает список контрактов за последний месяц."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    
+    results = []
+    
+    try:
+        # RSS-поиск по названию компании
+        url = "https://zakupki.gov.ru/epz/contract/search/rss.html"
+        r = requests.get(
+            url,
+            params={"searchString": company_name},
+            headers=headers,
+            timeout=20,
+            verify=False,
+        )
+        r.raise_for_status()
+        
+        # Парсим RSS XML
+        root = ET.fromstring(r.content)
+        
+        cutoff = dt.datetime.now() - dt.timedelta(days=30)  # только за последний месяц
+        
+        for item in root.findall(".//item"):
+            title = item.findtext("title", "")
+            link = item.findtext("link", "")
+            pub_date_str = item.findtext("pubDate", "")
+            desc_html = item.findtext("description", "")
+            
+            # Парсим дату
+            pub_date = None
+            if pub_date_str:
+                try:
+                    # Формат: "Thu, 27 Nov 2026 12:00:00 GMT"
+                    pub_date = dt.datetime.strptime(
+                        pub_date_str[:25], "%a, %d %b %Y %H:%M:%S"
+                    )
+                except ValueError:
+                    pass
+            
+            # Фильтр по дате
+            if pub_date and pub_date < cutoff:
+                continue
+            
+            # Извлекаем данные из HTML-описания
+            desc = re.sub(r"<[^>]+>", " ", desc_html)
+            desc = re.sub(r"\s+", " ", desc).strip()
+            
+            # Цена контракта
+            price_match = re.search(r"Цена контракта:\s*([\d\s,]+)", desc)
+            price = 0.0
+            if price_match:
+                try:
+                    price = float(
+                        price_match.group(1).strip()
+                        .replace(" ", "").replace(",", ".")
+                    )
+                except ValueError:
+                    pass
+            
+            # Статус
+            status_match = re.search(r"Статус контракта:\s*(\S+)", desc)
+            status = status_match.group(1) if status_match else ""
+            
+            # Реестровый номер
+            reg_num_match = re.search(r"№\s*(\d+)", title)
+            registry_number = reg_num_match.group(1) if reg_num_match else ""
+            
+            # Проверяем ИНН поставщика в описании
+            inn_match = re.search(rf"ИНН[:\s]+{company_inn}", desc)
+            if not inn_match:
+                # Контракт может быть с другой компанией с похожим названием
+                continue
+            
+            results.append({
+                "registry_number": registry_number,
+                "price": price,
+                "status": status,
+                "date": pub_date_str,
+                "link": f"https://zakupki.gov.ru{link}",
+            })
+    
+    except Exception as exc:
+        print(f"    [!] Тендеры для {company_name}: {exc} (пропускаем)")
+        return []
+    
+    return results
+
+
+def format_tenders_summary(tenders: list[dict]) -> str:
+    """Краткая сводка по тендерам для дайджеста."""
+    if not tenders:
+        return ""
+    
+    total_price = sum(t.get("price", 0) for t in tenders)
+    count = len(tenders)
+    
+    if total_price > 0:
+        return (
+            f"\n🏛️ <b>Госконтракты (за месяц):</b> {count} на сумму "
+            f"{total_price:,.0f} ₽".replace(",", " ")
+        )
+    else:
+        return f"\n🏛️ <b>Госконтракты (за месяц):</b> {count}"
+
+
+def format_financials_summary(fin: dict | None) -> str:
+    """Краткая сводка по финданным для дайджеста."""
+    if not fin or not fin.get("found"):
+        return ""
+    
+    revenue = fin.get("revenue")
+    profit = fin.get("profit")
+    year = fin.get("year")
+    
+    parts = []
+    if revenue is not None:
+        parts.append(f"Выручка: {revenue:,.0f} ₽".replace(",", " "))
+    if profit is not None:
+        parts.append(f"Прибыль: {profit:,.0f} ₽".replace(",", " "))
+    
+    if not parts:
+        return ""
+    
+    year_str = f" ({year})" if year else ""
+    return f"\n💰 <b>Финданные{year_str}:</b> " + ", ".join(parts)
 
 
 # --- diff -----------------------------------------------------------------
@@ -477,7 +652,6 @@ def run_normal(env: dict) -> None:
         if not changes:
             print(f"    Изменений нет")
             body = "🟢 Изменений нет. Стабильное состояние."
-            blocks.append(format_competitor_block(comp, body, 0))
         else:
             changed_count += 1
             print(f"    Изменений: {len(changes)}")
@@ -502,15 +676,27 @@ def run_normal(env: dict) -> None:
             if food_flag:
                 ai_text = "🍞 <b>Пищевой сегмент!</b> Конкурент сменил ОКВЭД на пищевой.\n\n" + ai_text
 
-            blocks.append(format_competitor_block(comp, ai_text, len(changes)))
+            body = ai_text
 
         # 4. Пробуем финданные (не критично если не получится)
         fin = fetch_financials(inn)
-        if fin:
+        fin_summary = format_financials_summary(fin)
+        if fin_summary:
             print(f"    Финданные: найдены")
+            body += fin_summary
         else:
             print(f"    Финданные: недоступны (ок)")
 
+        # 5. Проверяем тендеры на zakupki.gov.ru
+        tenders = fetch_tenders(comp["name"], inn)
+        tenders_summary = format_tenders_summary(tenders)
+        if tenders_summary:
+            print(f"    Тендеры: {len(tenders)} за месяц")
+            body += tenders_summary
+        else:
+            print(f"    Тендеры: не найдены")
+
+        blocks.append(format_competitor_block(comp, body, len(changes)))
         time.sleep(0.5)  # мягкий rate-limit между конкурентами
 
     # 5. Собираем и отправляем дайджест

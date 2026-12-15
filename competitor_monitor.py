@@ -11,15 +11,15 @@ competitor_monitor.py — еженедельный ИИ-дайджест кон�
   → снять текущий снапшот по каждому конкуренту
   → сравнить с прошлым снапшотом (competitor_state.json)
   → найденные изменения прогнать через GigaChat (интерпретация + тренд)
-  → отправить дайджест в Telegram-чат администрации
+  → поставить дайджест в очередь для отправки в рабочее время Красноярска
 
 Стоимость: 0 ₽/мес (DaData free + GigaChat free + GitHub Actions).
 
-ENV (обязательные):
+ENV:
   DADATA_TOKEN            — токен DaData (уже есть в проекте)
   TG_BOT_TOKEN            — токен Telegram-бота (уже есть)
-  GIGACHAT_CLIENT_ID      — ID клиента GigaChat API
-  GIGACHAT_CLIENT_SECRET  — секрет клиента GigaChat API
+  GIGACHAT_CLIENT_ID      — ID клиента GigaChat API (для ИИ-анализа)
+  GIGACHAT_CLIENT_SECRET  — секрет клиента GigaChat API (для ИИ-анализа)
 
 ENV (опциональные):
   ADMIN_CHAT_ID           — ID чата администрации (дефолт: -1002375937915)
@@ -34,11 +34,13 @@ import json
 import os
 import pathlib
 import re
+import textwrap
 import time
 import uuid
 import xml.etree.ElementTree as ET
 import datetime as dt
-from html import unescape
+from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 import requests
 import urllib3
@@ -60,7 +62,9 @@ COMPETITORS = [
 
 STATE_FILE = pathlib.Path("competitor_state.json")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "-1002375937915")
-TG_MSG_LIMIT = 4096  # макс. длина одного сообщения Telegram
+TG_MSG_LIMIT = 2000  # Запас для символов, занимающих две единицы UTF-16.
+TIMEZONE = ZoneInfo("Asia/Krasnoyarsk")
+PENDING_KEY = "_pending_messages"
 
 DADATA_PARTY_URL = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"
 GIGACHAT_OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
@@ -80,37 +84,24 @@ TRACKED_FIELDS = {
 FOOD_OKVED_PREFIXES = ("10", "11")
 
 
-# --- env ------------------------------------------------------------------
-
-def read_env() -> dict:
-    """Считать обязательные env-переменные; падаем с понятным сообщением."""
-    keys = ("DADATA_TOKEN", "TG_BOT_TOKEN", "GIGACHAT_CLIENT_ID", "GIGACHAT_CLIENT_SECRET")
-    env = {k: os.environ.get(k, "") for k in keys}
-    missing = [k for k, v in env.items() if not v]
-    if missing:
-        raise EnvironmentError(f"Не заданы env-переменные: {', '.join(missing)}")
-    return env
-
-
 # --- state ----------------------------------------------------------------
 
 def load_state() -> dict:
     """Загрузить прошлые снапшоты конкурентов из JSON."""
     if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, IOError):
-            print("[!] competitor_state.json повреждён — начинаем с чистого листа")
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("Некорректный формат competitor_state.json")
+        return state
     return {}
 
 
 def save_state(state: dict) -> None:
     """Сохранить снапшоты в JSON (коммитится в репо через GitHub Actions)."""
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print(f"[*] competitor_state.json сохранён: {len(state)} конкурентов")
+    temporary = STATE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(STATE_FILE)
+    print("[*] Состояние мониторинга сохранено")
 
 
 # --- sources --------------------------------------------------------------
@@ -148,7 +139,11 @@ def fetch_dadata_party(inn: str, token: str) -> dict | None:
     if r is None:
         print(f"    [!] DaData: пропускаем ИНН {inn} после 3 неудачных попыток")
         return None
-    suggestions = r.json().get("suggestions") or []
+    try:
+        suggestions = r.json().get("suggestions") or []
+    except (ValueError, AttributeError):
+        print(f"    [!] DaData: некорректный ответ для ИНН {inn}")
+        return None
     if not suggestions:
         print(f"    [!] DaData: пусто для ИНН {inn}")
         return None
@@ -211,31 +206,35 @@ def fetch_financials(inn: str) -> dict | None:
         fin_url = f"https://bo.nalog.gov.ru/bo-webservices/orgs/{org_id}/accounting"
         r2 = requests.get(fin_url, timeout=20, verify=False)
         if not r2.ok:
-            return {"found": True, "revenue": None, "profit": None}
+            return None
         
         fin_data = r2.json()
         
         # Извлекаем выручку и прибыль из последней отчётности
         reports = fin_data if isinstance(fin_data, list) else fin_data.get("reports", [])
         if not reports:
-            return {"found": True, "revenue": None, "profit": None}
+            return None
         
-        latest = reports[0]
+        latest = max(reports, key=lambda report: int(report.get("year") or 0))
         revenue = None
         profit = None
         
         # Ищем показатели в структуре отчётности
         indicators = latest.get("indicators", [])
         for ind in indicators:
-            code = ind.get("code", "")
+            code = str(ind.get("code", ""))
             value = ind.get("value")
-            if code == "4110":  # Выручка
+            if isinstance(value, str):
+                try:
+                    value = float(value.replace(" ", "").replace(",", "."))
+                except ValueError:
+                    continue
+            if code == "2110":  # Выручка
                 revenue = value
             elif code == "2400":  # Чистая прибыль
                 profit = value
         
         return {
-            "found": True,
             "revenue": revenue,
             "profit": profit,
             "year": latest.get("year"),
@@ -246,7 +245,7 @@ def fetch_financials(inn: str) -> dict | None:
         return None
 
 
-def fetch_tenders(company_name: str, company_inn: str) -> list[dict]:
+def fetch_tenders(company_name: str, company_inn: str) -> list[dict] | None:
     """Поиск госконтрактов через zakupki.gov.ru (RSS-лента).
     Возвращает список контрактов за последний месяц."""
     headers = {
@@ -271,6 +270,8 @@ def fetch_tenders(company_name: str, company_inn: str) -> list[dict]:
         
         # Парсим RSS XML
         root = ET.fromstring(r.content)
+        if root.find("channel") is None:
+            raise ValueError("Ожидалась RSS-лента контрактов")
         
         cutoff = dt.datetime.now() - dt.timedelta(days=30)  # только за последний месяц
         
@@ -330,63 +331,27 @@ def fetch_tenders(company_name: str, company_inn: str) -> list[dict]:
                 "price": price,
                 "status": status,
                 "date": pub_date_str,
-                "link": f"https://zakupki.gov.ru{link}",
+                "link": urljoin("https://zakupki.gov.ru", link) if link else "",
             })
     
     except Exception as exc:
         print(f"    [!] Тендеры для {company_name}: {exc} (пропускаем)")
-        return []
+        return None
     
     return results
-
-
-def format_tenders_summary(tenders: list[dict]) -> str:
-    """Краткая сводка по тендерам для дайджеста."""
-    if not tenders:
-        return ""
-    
-    total_price = sum(t.get("price", 0) for t in tenders)
-    count = len(tenders)
-    
-    if total_price > 0:
-        return (
-            f"\n🏛️ <b>Госконтракты (за месяц):</b> {count} на сумму "
-            f"{total_price:,.0f} ₽".replace(",", " ")
-        )
-    else:
-        return f"\n🏛️ <b>Госконтракты (за месяц):</b> {count}"
-
-
-def format_financials_summary(fin: dict | None) -> str:
-    """Краткая сводка по финданным для дайджеста."""
-    if not fin or not fin.get("found"):
-        return ""
-    
-    revenue = fin.get("revenue")
-    profit = fin.get("profit")
-    year = fin.get("year")
-    
-    parts = []
-    if revenue is not None:
-        parts.append(f"Выручка: {revenue:,.0f} ₽".replace(",", " "))
-    if profit is not None:
-        parts.append(f"Прибыль: {profit:,.0f} ₽".replace(",", " "))
-    
-    if not parts:
-        return ""
-    
-    year_str = f" ({year})" if year else ""
-    return f"\n💰 <b>Финданные{year_str}:</b> " + ", ".join(parts)
 
 
 # --- diff -----------------------------------------------------------------
 
 def detect_changes(old_snap: dict, new_snap: dict) -> list[dict]:
-    """Сравнить два снапшота и вернуть список изменений."""
+    """Сравнить полученные поля ЕГРЮЛ с последними известными значениями."""
     changes = []
     for field_key, field_name in TRACKED_FIELDS.items():
         old_val = (old_snap.get(field_key) or "").strip()
         new_val = (new_snap.get(field_key) or "").strip()
+        if field_key == "founders":
+            old_val = "; ".join(sorted(old_val.split("; ")))
+            new_val = "; ".join(sorted(new_val.split("; ")))
         if old_val != new_val and new_val:
             changes.append({
                 "field": field_name,
@@ -394,6 +359,70 @@ def detect_changes(old_snap: dict, new_snap: dict) -> list[dict]:
                 "old": old_val,
                 "new": new_val,
             })
+    return changes
+
+
+def update_financials(snapshot: dict, fin: dict | None) -> list[dict]:
+    """Сравнить сопоставимые годовые отчёты, сохраняя данные при отказе источника."""
+    if not fin or not fin.get("year") or all(fin.get(key) is None for key in ("revenue", "profit")):
+        return []
+
+    old = snapshot.get("financials")
+    year = int(fin["year"])
+    if old and year < old["year"]:
+        return []
+
+    current = old.copy() if old and year == old["year"] else {"year": year}
+    for key in ("revenue", "profit"):
+        if fin.get(key) is not None:
+            current[key] = fin[key]
+    snapshot["financials"] = current
+    if not old:
+        return []
+
+    changes = []
+    if year != old["year"]:
+        changes.append({"field": "Год финотчётности", "field_key": "financials",
+                        "old": str(old["year"]), "new": str(year)})
+    for key, label in (("revenue", "Выручка"), ("profit", "Чистая прибыль")):
+        if key in current and (current[key] != old.get(key) or year != old["year"]):
+            changes.append({
+                "field": label,
+                "field_key": "financials",
+                "old": format_rubles(old[key]) if key in old else "",
+                "new": format_rubles(current[key]),
+            })
+    return changes
+
+
+def format_rubles(value: int | float) -> str:
+    return f"{value:,.0f} ₽".replace(",", " ")
+
+
+def update_contracts(snapshot: dict, tenders: list[dict] | None) -> list[dict]:
+    """Уведомлять о новых контрактах по реестровому номеру или ссылке."""
+    if tenders is None:
+        return []
+
+    seen = set(snapshot.get("seen_contracts", []))
+    first_check = "seen_contracts" not in snapshot
+    changes = []
+    for tender in tenders:
+        contract_id = tender["registry_number"] or tender["link"]
+        if not contract_id or contract_id in seen:
+            continue
+        seen.add(contract_id)
+        if first_check:
+            continue
+
+        details = f"№ {tender['registry_number']}" if tender["registry_number"] else ""
+        if tender["price"] > 0:
+            details = f"{details} · {format_rubles(tender['price'])}".strip(" ·")
+        if tender["link"]:
+            details = f"{details} {tender['link']}".strip()
+        changes.append({"field": "Новый госконтракт", "field_key": "contract",
+                        "old": "", "new": details})
+    snapshot["seen_contracts"] = sorted(seen)
     return changes
 
 
@@ -407,8 +436,8 @@ def has_food_okved_change(changes: list[dict]) -> bool:
     return False
 
 
-def format_changes_for_ai(changes: list[dict]) -> str:
-    """Список изменений → текст для промпта ИИ."""
+def format_changes(changes: list[dict]) -> str:
+    """Показать исходные и новые значения для дайджеста и ИИ-анализа."""
     lines = []
     for ch in changes:
         if ch["old"]:
@@ -492,242 +521,136 @@ class GigaChatClient:
 
 # --- outputs --------------------------------------------------------------
 
-def send_telegram(text: str, tg_token: str, chat_id: str) -> bool:
-    """Отправить одно сообщение в Telegram (HTML)."""
-    url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+def send_telegram(text: str, token: str, chat_id: str) -> bool:
+    """Отправить одно сообщение и проверить подтверждение Telegram."""
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        r = requests.post(url, json=payload, timeout=30)
-        if not r.ok:
-            print(f"    [!] Telegram: {r.status_code} {r.text[:200]}")
-            return False
-        return True
-    except Exception as exc:
-        print(f"    [!] Telegram: {exc}")
-        return False
+        response = requests.post(url, json={
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }, timeout=30)
+        if response.ok and response.json().get("ok"):
+            return True
+        print(f"[!] Telegram отклонил отправку (HTTP {response.status_code})")
+    except (requests.RequestException, ValueError) as exc:
+        print(f"[!] Ошибка отправки в Telegram: {type(exc).__name__}")
+    return False
 
 
-def send_telegram_chunks(text: str, tg_token: str, chat_id: str) -> bool:
-    """Разбить длинный текст на части по TG_MSG_LIMIT и отправить по порядку."""
-    if len(text) <= TG_MSG_LIMIT:
-        return send_telegram(text, tg_token, chat_id)
-
-    # Разбиваем по разделителям конкурентов (горизонтальная линия)
-    separator = "─" * 30
-    parts = text.split(separator)
-
-    chunks: list[str] = []
-    current = ""
-    for part in parts:
-        candidate = current + separator + part if current else part
-        if len(candidate) > TG_MSG_LIMIT and current:
-            chunks.append(current.rstrip())
-            current = part
-        else:
-            current = candidate
-    if current.strip():
-        chunks.append(current.rstrip())
-
-    ok = True
-    for i, chunk in enumerate(chunks, 1):
-        print(f"    [*] Отправка части {i}/{len(chunks)}...")
-        if not send_telegram(chunk, tg_token, chat_id):
-            ok = False
-        time.sleep(0.3)
-    return ok
+def delivery_is_open(now: dt.datetime | None = None) -> bool:
+    local = now.astimezone(TIMEZONE) if now else dt.datetime.now(TIMEZONE)
+    return local.weekday() < 5 and 9 <= local.hour < 18
 
 
-def get_week_label() -> str:
-    """Метка текущей недели: '24–30 ноября 2026'."""
-    today = dt.date.today()
-    week_start = today - dt.timedelta(days=today.weekday())
-    week_end = week_start + dt.timedelta(days=6)
-    months = [
-        "января", "февраля", "марта", "апреля", "мая", "июня",
-        "июля", "августа", "сентября", "октября", "ноября", "декабря",
-    ]
-    return (
-        f"{week_start.day} {months[week_start.month - 1]} – "
-        f"{week_end.day} {months[week_end.month - 1]} {week_end.year}"
-    )
-
-
-def format_competitor_block(comp: dict, body_text: str, changes_count: int) -> str:
-    """Один блок конкурента для дайджеста."""
-    marker = "🔴 " if comp["priority"] else ""
-    name_line = f"{marker}<b>{comp['name']}</b> ({comp['region']})"
-    events_line = f"Изменений за неделю: {changes_count}"
-    return f"{name_line}\n{events_line}\n{body_text}"
-
-
-def build_digest(blocks: list[str], week_label: str, changed_count: int, total: int) -> str:
-    """Собрать итоговый дайджест из блоков конкурентов + футер."""
-    header = (
-        f"📊 <b>ДАЙДЖЕСТ КОНКУРЕНТОВ ЭЗК</b>\n"
-        f"Неделя: {week_label}\n"
-        f"{'─' * 30}"
-    )
-    footer = f"\n{'─' * 30}\n📈 Итого: изменений у {changed_count} из {total} конкурентов"
-    body = "\n\n".join(blocks)
-    return header + "\n\n" + body + footer
-
-
-# --- main -----------------------------------------------------------------
-
-def run_baseline(env: dict) -> None:
-    """--baseline: первый прогон, записываем снапшоты без ИИ."""
-    print("[*] РЕЖИМ BASELINE: фиксируем текущее состояние конкурентов")
-    state = {}
-    for comp in COMPETITORS:
-        inn = comp["inn"]
-        print(f"[*] {comp['name']} (ИНН {inn})...")
-        data = fetch_dadata_party(inn, env["DADATA_TOKEN"])
-        if data:
-            state[inn] = snapshot_from_dadata(data)
-            print(f"    ✓ снапшот записан")
-        else:
-            print(f"    ✗ данные не получены")
-        time.sleep(0.3)  # мягкий rate-limit
-
-    save_state(state)
-
-    # Уведомляем в Telegram о завершении baseline
-    msg = (
-        f"📋 <b>Базовая линия конкурентов установлена</b>\n"
-        f"Записано снапшотов: {len(state)} из {len(COMPETITORS)}\n"
-        f"Следующий прогон сравнит данные с текущим состоянием."
-    )
-    ok = send_telegram(msg, env["TG_BOT_TOKEN"], ADMIN_CHAT_ID)
-    if ok:
-        print("[*] Уведомление о baseline отправлено в Telegram")
-    else:
-        print("[!] Telegram-уведомление не отправлено (проверь токен/чат)")
-
-    print("[*] Baseline завершён.")
-
-
-def run_normal(env: dict) -> None:
-    """Боевой прогон: дифф → ИИ → Telegram."""
-    print("[*] Запуск еженедельного мониторинга конкурентов...")
-    state = load_state()
-
-    if not state:
-        print("[!] Состояние пустое — выполняю baseline вместо боевого прогона")
-        run_baseline(env)
-        return
-
-    gigachat = GigaChatClient(env["GIGACHAT_CLIENT_ID"], env["GIGACHAT_CLIENT_SECRET"])
-    blocks: list[str] = []
-    new_state: dict[str, dict] = {}
-    changed_count = 0
-
-    for comp in COMPETITORS:
-        inn = comp["inn"]
-        print(f"[*] {comp['name']} (ИНН {inn})...")
-
-        # 1. Получаем текущие данные из DaData
-        data = fetch_dadata_party(inn, env["DADATA_TOKEN"])
-        if not data:
-            blocks.append(
-                format_competitor_block(
-                    comp, "⚠️ Не удалось получить данные из DaData", 0
-                )
-            )
-            new_state[inn] = state.get(inn, {})
-            time.sleep(0.5)
+def split_digest(blocks: list[str]) -> list[str]:
+    """Собрать сообщения, сохраняя границы блоков и строк где возможно."""
+    header = f"📊 Дайджест конкурентов ЭЗК · {dt.datetime.now(TIMEZONE):%d.%m.%Y}"
+    messages = []
+    current = header
+    line_width = TG_MSG_LIMIT - len(header) - 1
+    for block in blocks:
+        if len(current) + 2 + len(block) <= TG_MSG_LIMIT:
+            current += "\n\n" + block
             continue
 
-        new_snap = snapshot_from_dadata(data)
-        new_state[inn] = new_snap
+        if current != header:
+            messages.append(current)
+            current = header
 
-        # 2. Определяем изменения
-        old_snap = state.get(inn, {})
-        changes = detect_changes(old_snap, new_snap)
+        for line in block.splitlines():
+            for part in textwrap.wrap(line, width=line_width, replace_whitespace=False) or [""]:
+                if len(current) + 1 + len(part) > TG_MSG_LIMIT:
+                    messages.append(current)
+                    current = header
+                current += "\n" + part
+    if current != header:
+        messages.append(current)
+    return messages
 
-        if not changes:
-            print(f"    Изменений нет")
-            body = "🟢 Изменений нет. Стабильное состояние."
-        else:
-            changed_count += 1
-            print(f"    Изменений: {len(changes)}")
 
-            # Приоритетное событие: переход на пищевой ОКВЭД
-            food_flag = has_food_okved_change(changes)
-            if food_flag:
-                print(f"    🔴 ПРИОРИТЕТ: смена ОКВЭД на пищевой!")
+def collect(env: dict, *, baseline: bool = False) -> None:
+    """Сохранить снимки и добавить обнаруженные изменения в очередь."""
+    state = load_state()
+    initial_state = state.copy()
+    blocks = []
+    client_id = env.get("GIGACHAT_CLIENT_ID")
+    client_secret = env.get("GIGACHAT_CLIENT_SECRET")
+    ai = GigaChatClient(client_id, client_secret) if client_id and client_secret else None
+    for comp in COMPETITORS:
+        inn = comp["inn"]
+        old = state.get(inn, {})
+        current = old.copy()
+        print(f"[*] Проверка: {comp['name']}")
 
-            changes_text = format_changes_for_ai(changes)
+        data = fetch_dadata_party(inn, env["DADATA_TOKEN"])
+        changes = []
+        if data:
+            fields = snapshot_from_dadata(data)
+            if any(old.get(key) for key in TRACKED_FIELDS):
+                changes.extend(detect_changes(old, fields))
+            current.update({key: value for key, value in fields.items() if value})
+        changes.extend(update_financials(current, fetch_financials(inn)))
+        changes.extend(update_contracts(current, fetch_tenders(comp["name"], inn)))
+        if current:
+            state[inn] = current
 
-            # 3. ИИ-интерпретация через GigaChat
+        print(f"    Изменений: {len(changes)}")
+        if baseline or not changes:
+            continue
+
+        facts = format_changes(changes)
+        priority = "🔴 " if comp["priority"] else ""
+        block = f"{priority}{comp['name']} ({comp['region']})\n{facts}"
+        if has_food_okved_change(changes):
+            block += "\n🍞 Конкурент сменил ОКВЭД на пищевой."
+        if ai:
             try:
-                ai_text = gigachat.interpret(comp["name"], comp["region"], changes_text)
+                analysis = ai.interpret(comp["name"], comp["region"], facts)
             except Exception as exc:
-                print(f"    [!] GigaChat ошибка: {exc}")
-                ai_text = (
-                    f"⚠️ ИИ-анализ недоступен\n\n"
-                    f"Сырые изменения:\n{changes_text}"
-                )
+                print(f"    [!] ИИ-анализ недоступен: {type(exc).__name__}")
+            else:
+                if analysis.strip():
+                    block += f"\n\nКомментарий GigaChat\n{analysis.strip()}"
+        blocks.append(block)
 
-            if food_flag:
-                ai_text = "🍞 <b>Пищевой сегмент!</b> Конкурент сменил ОКВЭД на пищевой.\n\n" + ai_text
+    if blocks:
+        state[PENDING_KEY] = state.get(PENDING_KEY, []) + split_digest(blocks)
+    if state != initial_state:
+        save_state(state)
 
-            body = ai_text
 
-        # 4. Пробуем финданные (не критично если не получится)
-        fin = fetch_financials(inn)
-        fin_summary = format_financials_summary(fin)
-        if fin_summary:
-            print(f"    Финданные: найдены")
-            body += fin_summary
-        else:
-            print(f"    Финданные: недоступны (ок)")
-
-        # 5. Проверяем тендеры на zakupki.gov.ru
-        tenders = fetch_tenders(comp["name"], inn)
-        tenders_summary = format_tenders_summary(tenders)
-        if tenders_summary:
-            print(f"    Тендеры: {len(tenders)} за месяц")
-            body += tenders_summary
-        else:
-            print(f"    Тендеры: не найдены")
-
-        blocks.append(format_competitor_block(comp, body, len(changes)))
-        time.sleep(0.5)  # мягкий rate-limit между конкурентами
-
-    # 5. Собираем и отправляем дайджест
-    week_label = get_week_label()
-    digest = build_digest(blocks, week_label, changed_count, len(COMPETITORS))
-
-    ok = send_telegram_chunks(digest, env["TG_BOT_TOKEN"], ADMIN_CHAT_ID)
-    if ok:
-        print("[*] Дайджест отправлен в Telegram")
-    else:
-        print("[!] Дайджест НЕ отправлен — проверь токен/чат")
-
-    # 6. Сохраняем новое состояние
-    save_state(new_state)
-    print("[*] Завершено")
+def deliver(env: dict) -> bool:
+    """Доставить очередь в рабочие часы. Успешные части удаляются по одной."""
+    state = load_state()
+    pending = state.get(PENDING_KEY, [])
+    while pending:
+        if not delivery_is_open():
+            print("[*] Отправка отложена до рабочего окна Красноярска")
+            return True
+        if not send_telegram(pending[0], env["TG_BOT_TOKEN"], ADMIN_CHAT_ID):
+            return False
+        pending.pop(0)
+        if not pending:
+            del state[PENDING_KEY]
+        save_state(state)
+        print("[*] Сообщение доставлено в Telegram")
+    print("[*] Очередь отправки пуста")
+    return True
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="ИИ-дайджест конкурентов ЭЗК")
-    parser.add_argument(
-        "--baseline", action="store_true",
-        help="первый прогон: записать состояние без ИИ",
-    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--baseline", action="store_true", help="обновить снимки без рассылки")
+    mode.add_argument("--collect", action="store_true", help="проверить источники и заполнить очередь")
+    mode.add_argument("--deliver", action="store_true", help="отправить сообщения из очереди")
     args = parser.parse_args()
-
-    env = read_env()
-
-    if args.baseline:
-        run_baseline(env)
-    else:
-        run_normal(env)
+    env = os.environ
+    if not args.deliver:
+        collect(env, baseline=args.baseline)
+    if not args.baseline and not args.collect and not deliver(env):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

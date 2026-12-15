@@ -2,8 +2,10 @@ name: Дайджест конкурентов ЭЗК
 
 on:
   schedule:
-    # Каждый понедельник 10:00 Красноярск (03:00 UTC)
-    - cron: "0 3 * * 1"
+    # Проверка источников по понедельникам в 10:12 по Красноярску.
+    - cron: "12 3 * * 1"
+    # Повтор доставки в 09:17 и 14:17 по рабочим дням.
+    - cron: "17 2,7 * * 1-5"
   workflow_dispatch:
     inputs:
       mode:
@@ -14,15 +16,24 @@ on:
         options:
           - run
           - baseline
+          - deliver
+
+concurrency:
+  group: competitor-monitor-main
+  cancel-in-progress: false
 
 jobs:
   monitor:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Python 3.12
         uses: actions/setup-python@v5
@@ -32,37 +43,46 @@ jobs:
       - name: Зависимости
         run: pip install requests
 
-      - name: Запуск мониторинга
-        env:
-          DADATA_TOKEN: ${{ secrets.DADATA_TOKEN }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          ADMIN_CHAT_ID: "-1002375937915"
-          GIGACHAT_CLIENT_ID: ${{ secrets.GIGACHAT_CLIENT_ID }}
-          GIGACHAT_CLIENT_SECRET: ${{ secrets.GIGACHAT_CLIENT_SECRET }}
-        run: |
-          set -e
-          echo "Режим: ${{ github.event.inputs.mode || 'run' }}"
-          echo "Проверка секретов..."
-          [ -n "$DADATA_TOKEN" ] || (echo "::error::DADATA_TOKEN не задан" && exit 1)
-          [ -n "$TG_BOT_TOKEN" ] || (echo "::error::TG_BOT_TOKEN не задан" && exit 1)
-          [ -n "$GIGACHAT_CLIENT_ID" ] || (echo "::error::GIGACHAT_CLIENT_ID не задан" && exit 1)
-          [ -n "$GIGACHAT_CLIENT_SECRET" ] || (echo "::error::GIGACHAT_CLIENT_SECRET не задан" && exit 1)
-          echo "Все секреты на месте. Запуск..."
-          
-          if [ "${{ github.event.inputs.mode }}" = "baseline" ]; then
-            python competitor_monitor.py --baseline
-          else
-            python competitor_monitor.py
-          fi
-
-      - name: Коммит состояния
+      - name: Настройка записи состояния
         run: |
           git config user.name "ezk-bot"
           git config user.email "bot@users.noreply.github.com"
+
+      - name: Проверка источников
+        if: github.event.schedule == '12 3 * * 1' || inputs.mode == 'run' || inputs.mode == 'baseline'
+        env:
+          MODE: ${{ inputs.mode }}
+          DADATA_TOKEN: ${{ secrets.DADATA_TOKEN }}
+          GIGACHAT_CLIENT_ID: ${{ secrets.GIGACHAT_CLIENT_ID }}
+          GIGACHAT_CLIENT_SECRET: ${{ secrets.GIGACHAT_CLIENT_SECRET }}
+        run: |
+          : "${DADATA_TOKEN:?DADATA_TOKEN не задан}"
+          if [ "$MODE" = "baseline" ]; then
+            python competitor_monitor.py --baseline
+          else
+            python competitor_monitor.py --collect
+          fi
           git add competitor_state.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore: обновить состояние конкурентов [skip ci]"
+            git commit -m "chore: сохранить результаты мониторинга [skip ci]"
             git push
-          else
-            echo "Изменений нет — коммит не нужен"
+          fi
+
+      - name: Доставка очереди
+        if: inputs.mode != 'baseline'
+        id: delivery
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          ADMIN_CHAT_ID: "-1002375937915"
+        run: |
+          : "${TG_BOT_TOKEN:?TG_BOT_TOKEN не задан}"
+          python competitor_monitor.py --deliver
+
+      - name: Сохранение подтверждённой доставки
+        if: always() && (steps.delivery.outcome == 'success' || steps.delivery.outcome == 'failure')
+        run: |
+          git add competitor_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: сохранить подтверждённую доставку [skip ci]"
+            git push
           fi

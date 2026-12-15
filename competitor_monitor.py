@@ -184,65 +184,45 @@ def snapshot_from_dadata(data: dict) -> dict:
 
 
 def fetch_financials(inn: str) -> dict | None:
-    """Получить финотчётность из ГИР БО ФНС (выручка/прибыль за последний год).
-    Публичный эндпоинт хрупкий — при любой ошибке возвращаем None."""
+    """Получить выручку и чистую прибыль из годового отчёта ГИР БО."""
+    base_url = "https://bo.nalog.gov.ru"
     try:
-        # Шаг 1: Найти организацию по ИНН
-        search_url = f"https://bo.nalog.gov.ru/bo-webservices/orgs/search?query={inn}"
-        r = requests.get(search_url, timeout=20, verify=False)
-        if not r.ok:
+        response = requests.get(
+            f"{base_url}/advanced-search/organizations/search",
+            params={"query": inn, "page": 0, "size": 10},
+            timeout=20,
+        )
+        response.raise_for_status()
+        org = next(
+            (org for org in response.json()["content"]
+             if re.sub(r"<[^>]+>", "", org.get("inn") or "") == inn),
+            None,
+        )
+        if not org:
+            print(f"    [!] ГИР БО: организация с ИНН {inn} не найдена")
             return None
-        
-        data = r.json()
-        orgs = data if isinstance(data, list) else data.get("orgs", [])
-        if not orgs:
-            return None
-        
-        org_id = orgs[0].get("orgId") or orgs[0].get("id")
-        if not org_id:
-            return None
-        
-        # Шаг 2: Получить финотчётность
-        fin_url = f"https://bo.nalog.gov.ru/bo-webservices/orgs/{org_id}/accounting"
-        r2 = requests.get(fin_url, timeout=20, verify=False)
-        if not r2.ok:
-            return None
-        
-        fin_data = r2.json()
-        
-        # Извлекаем выручку и прибыль из последней отчётности
-        reports = fin_data if isinstance(fin_data, list) else fin_data.get("reports", [])
-        if not reports:
-            return None
-        
-        latest = max(reports, key=lambda report: int(report.get("year") or 0))
-        revenue = None
-        profit = None
-        
-        # Ищем показатели в структуре отчётности
-        indicators = latest.get("indicators", [])
-        for ind in indicators:
-            code = str(ind.get("code", ""))
-            value = ind.get("value")
-            if isinstance(value, str):
-                try:
-                    value = float(value.replace(" ", "").replace(",", "."))
-                except ValueError:
+
+        response = requests.get(f"{base_url}/nbo/organizations/{org['id']}/bfo/", timeout=20)
+        response.raise_for_status()
+        reports = sorted(response.json(), key=lambda report: int(report["period"]), reverse=True)
+        for report in reports:
+            for revision in report.get("typeCorrections") or []:
+                if revision.get("type") != 12:  # Годовая отчётность.
                     continue
-            if code == "2110":  # Выручка
-                revenue = value
-            elif code == "2400":  # Чистая прибыль
-                profit = value
-        
-        return {
-            "revenue": revenue,
-            "profit": profit,
-            "year": latest.get("year"),
-        }
-        
-    except Exception as exc:
-        print(f"    [!] ГИР БО для ИНН {inn}: {exc} (пропускаем)")
-        return None
+                financial_result = (revision.get("correction") or {}).get("financialResult") or {}
+                revenue = financial_result.get("current2110")
+                profit = financial_result.get("current2400")
+                if revenue is not None or profit is not None:
+                    # В отчётах ГИР БО показатели приведены в тысячах рублей.
+                    return {
+                        "year": int(report["period"]),
+                        "revenue": round(revenue * 1000) if revenue is not None else None,
+                        "profit": round(profit * 1000) if profit is not None else None,
+                    }
+        print(f"    [!] ГИР БО: годовая отчётность для ИНН {inn} недоступна")
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"    [!] ГИР БО для ИНН {inn}: {exc}")
+    return None
 
 
 def fetch_tenders(company_name: str, company_inn: str) -> list[dict] | None:

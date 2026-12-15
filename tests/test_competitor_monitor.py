@@ -127,5 +127,23 @@ class CompetitorMonitorTests(unittest.TestCase):
         self.assertIn("Второй конкурент", messages[-1])
 
 
+class FinancialSourceTests(unittest.TestCase):
+    @patch.object(monitor.requests, "get")
+    def test_uses_exact_inn_latest_annual_report_and_converts_to_rubles(self, get):
+        get.return_value.json.side_effect = [
+            {"content": [{"id": 1, "inn": "another"}, {"id": 2, "inn": "<strong>123</strong>"}]},
+            [
+                {"period": "2024", "typeCorrections": [{"type": 12, "correction": {
+                    "financialResult": {"current2110": 1, "current2400": 2}
+                }}]},
+                {"period": "2025", "typeCorrections": [{"type": 6}, {"type": 12, "correction": {
+                    "financialResult": {"current2110": 8356, "current2400": 0}
+                }}]},
+            ],
+        ]
+        self.assertEqual(monitor.fetch_financials("123"), {"year": 2025, "revenue": 8356000, "profit": 0})
+        self.assertTrue(get.call_args.args[0].endswith("/organizations/2/bfo/"))
+
+
 if __name__ == "__main__":
     unittest.main()
